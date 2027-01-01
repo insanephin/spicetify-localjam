@@ -30,7 +30,7 @@ async function displayName() {
 			ui.update();
 		},
 		async newGuest() {
-			app.guest = new Guest({ name: await displayName(), onChange: ui.update });
+			app.guest = new Guest({ name: await displayName(), library: app.library, onChange: ui.update, onNotice: text => Spicetify.showNotification(text, true) });
 			ui.update();
 			return app.guest;
 		},

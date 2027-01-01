@@ -78,6 +78,7 @@ export class Streamer {
 	#context = new AudioContext({ sampleRate: 48000 });
 	#output = this.#context.createMediaStreamDestination();
 	#song = null;
+	#relayed = null;
 	#request = 0;
 
 	constructor() {
@@ -114,8 +115,15 @@ export class Streamer {
 		this.#song?.follow(pos, playing);
 	}
 
+	relay(track) {
+		this.#relayed?.disconnect();
+		this.#relayed = track && this.#context.createMediaStreamSource(new MediaStream([track]));
+		this.#relayed?.connect(this.#output);
+	}
+
 	close() {
 		this.unload();
+		this.relay(null);
 		this.track.stop();
 		this.#context.close();
 	}

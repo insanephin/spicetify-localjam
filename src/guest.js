@@ -1,22 +1,22 @@
 import { deriveRoom, openCode, packCode, prove, proven } from './codes.js';
-import { follow, newMemory } from './follow.js';
-import { describe, newPeer, opusOnly } from './link.js';
+import { choose, holding, newIntent, noticed, overdue, press, release, songOver } from './control.js';
+import { follow, newMemory, positionAt, sameTrack } from './follow.js';
+import { BUFFER_MS, describe, newPeer, opusOnly, playStream, send, sendSound } from './link.js';
 import { warn } from './log.js';
 import { openMailbox } from './mailbox.js';
 import { player } from './player.js';
-import { cleanName, number, PROTOCOL, readArt, readState, TICK_MS } from './protocol.js';
+import { cleanName, number, PROTOCOL, readArt, readControl, readState, readUri, TICK_MS } from './protocol.js';
+import { LocalSound } from './sound.js';
 
 const PING_MS = 5000;
 const ASK_AGAIN_MS = 5000;
 const CONNECT_MS = 25_000;
-const BUFFER_MS = 300;
 const MAX_RETRIES = 3;
+const PATIENCE_MS = 1500;
+const RETURN_MS = 4000;
+const HOST_ONLY = 'Only the host can control this Jam.';
 const LOST = 'Lost the connection to the host.';
 const REFUSALS = { full: 'This Jam is full.', version: 'You and the host have different versions of LocalJam. Update both to the latest version.' };
-
-function send(channel, message) {
-	if (channel.readyState === 'open') channel.send(JSON.stringify(message));
-}
 
 export class Guest {
 	status = 'connecting';
@@ -27,12 +27,24 @@ export class Guest {
 	art = null;
 	gaveUp = false;
 	#memory = newMemory();
+	#intent = newIntent();
+	#before = null;
+	#beforeAt = 0;
+	#library;
+	#sound = null;
+	#picked = null;
+	#sharing = null;
+	#returning = null;
+	#voice = null;
+	#patientUntil = 0;
+	#channel = null;
 	#offset = 0;
 	#bestTrip = Infinity;
 	#retries = 0;
 	#audio = new Audio();
 	#name;
 	#onChange;
+	#onNotice;
 	#secret = null;
 	#key = null;
 	#id = null;
@@ -44,22 +56,32 @@ export class Guest {
 	#pinging;
 	#timer;
 	#unlisten;
+	#ignoreUser;
 
-	constructor({ name, onChange }) {
+	constructor({ name, library, onChange, onNotice }) {
 		this.#name = cleanName(name);
+		this.#library = library;
 		this.#onChange = onChange;
+		this.#onNotice = onNotice;
 		this.#audio.muted = true;
 	}
 
 	get streaming() {
-		return this.status === 'connected' && !!this.state?.stream;
+		return this.status === 'connected' && !!this.state?.stream && !this.state.mine;
+	}
+
+	get missing() {
+		return this.#sharing ? this.#sound.missing : null;
+	}
+
+	get heard() {
+		if (!this.streaming) return null;
+		const { uri, title, artist, dur, playing, allowed } = this.state;
+		return { title, artist, dur, pos: this.position, playing, image: this.art?.uri === uri ? this.art.image : '', controls: allowed };
 	}
 
 	get position() {
-		if (!this.state) return 0;
-		const { pos, at, playing, dur } = this.state;
-		const now = pos + (playing ? Date.now() + this.#offset - at : 0);
-		return Math.max(0, dur ? Math.min(now, dur) : now);
+		return this.state ? positionAt(this.state, Date.now() + this.#offset) : 0;
 	}
 
 	async join(secret) {
@@ -108,18 +130,25 @@ export class Guest {
 		await this.#accept(answer.sdp);
 	}
 
+	press({ name, pos }) {
+		if (this.state?.allowed) this.#control({ do: name, pos });
+	}
+
+	reloadTrack() {
+		if (this.#sharing) this.#sound.change(player.now());
+	}
+
 	leave() {
 		this.#end('');
 	}
 
 	#connect({ direct }) {
 		const pc = this.#pc = newPeer({ direct });
-		opusOnly(pc.addTransceiver('audio', { direction: 'recvonly' }));
+		this.#voice = pc.addTransceiver('audio', { direction: 'sendrecv' });
+		opusOnly(this.#voice);
 		pc.addEventListener('track', ({ track, receiver }) => {
 			receiver.jitterBufferTarget = BUFFER_MS;
-			this.#audio.srcObject = new MediaStream([track]);
-			this.#audio.muted = true;
-			this.#audio.play().catch(e => warn('stream did not start', e));
+			playStream(this.#audio, track);
 		});
 		const channel = pc.createDataChannel('localjam');
 		channel.addEventListener('open', () => this.#pc === pc && this.#hello(pc, channel));
@@ -175,12 +204,16 @@ export class Guest {
 		this.#stopWaiting();
 		this.status = 'connected';
 		this.#retries = 0;
+		this.#channel = channel;
+		this.#before = null;
+		release(this.#intent);
 		this.#bestTrip = Infinity;
 		const ping = () => send(channel, { t: 'ping', c: Date.now() });
 		ping();
 		this.#pinging = setInterval(ping, PING_MS);
 		this.#timer = setInterval(() => this.#tick(), TICK_MS);
 		this.#unlisten = player.listen(() => this.#tick());
+		this.#ignoreUser = player.intercept(command => this.#pressed(command));
 		this.#onChange();
 	}
 
@@ -197,6 +230,12 @@ export class Guest {
 		clearInterval(this.#timer);
 		this.#unlisten?.();
 		this.#unlisten = null;
+		this.#ignoreUser?.();
+		this.#ignoreUser = null;
+		this.#channel = null;
+		this.#sharing = null;
+		this.#sound?.close();
+		this.#sound = null;
 		const pc = this.#pc;
 		this.#pc = null;
 		pc?.close();
@@ -218,7 +257,7 @@ export class Guest {
 
 	#end(error) {
 		if (this.status === 'ended') return;
-		const followed = this.status === 'connected' && this.state && !this.state.stream;
+		const followed = this.status === 'connected' && this.state && !this.state.stream && !this.state.mine;
 		this.#disconnect();
 		this.status = 'ended';
 		this.error = error;
@@ -234,6 +273,9 @@ export class Guest {
 		if (message.t === 'state') this.#updateState(readState(message));
 		else if (message.t === 'art') this.#updateArt(readArt(message));
 		else if (message.t === 'pong') this.#updateClock(number(message.c), number(message.h));
+		else if (message.t === 'share') this.#share(readUri(message));
+		else if (message.t === 'control') this.#obey(readControl(message));
+		else if (message.t === 'denied') this.#settle();
 		else if (message.t === 'bye') this.#end('The host ended the Jam.');
 	}
 
@@ -241,7 +283,8 @@ export class Guest {
 		const before = this.state;
 		this.state = state;
 		if (before?.uri !== state.uri) this.gaveUp = false;
-		if (before && ['uri', 'playing', 'stream'].every(name => before[name] === state[name])) return;
+		if (before && ['uri', 'playing', 'stream', 'allowed', 'mine'].every(name => before[name] === state[name])) return;
+		this.#patientUntil = 0;
 		this.#tick();
 		this.#onChange();
 	}
@@ -259,18 +302,130 @@ export class Guest {
 		this.#offset = hostTime - (sent + now) / 2;
 	}
 
+	#control(control) {
+		send(this.#channel, { t: 'control', ...control });
+	}
+
+	#settle() {
+		release(this.#intent);
+		this.#patientUntil = 0;
+		this.#tick();
+	}
+
+	#pressed(command) {
+		if (!this.state) return true;
+		const { allow, send: control } = press(command, this.state, player.now(), this.#intent, Date.now());
+		if (!this.state.allowed) this.#onNotice(HOST_ONLY);
+		if (control) this.#control(control);
+		return allow;
+	}
+
+	#noticeMediaKey(current, now) {
+		const command = noticed(this.#before, current, player.commandedAt, now);
+		if (!command || !this.state.allowed) return;
+		if (current.uri !== this.#before.uri && (sameTrack(this.state, current) || overdue(this.#intent, now))) return;
+		const { send: control } = press(command, this.state, current, this.#intent, now);
+		if (!control) return;
+		this.#control(control);
+		if (!this.state.stream) this.#patientUntil = now + PATIENCE_MS;
+	}
+
+	#share(uri) {
+		const current = player.now();
+		if (current.uri !== uri || this.#picked !== uri) {
+			if (!holding(this.state, this.#intent, Date.now())) send(this.#channel, { t: 'done', uri });
+			return;
+		}
+		this.#sound ??= new LocalSound(this.#library, { onChange: () => this.#soundChanged(), onArt: art => send(this.#channel, { t: 'art', ...art }) });
+		this.#sharing = uri;
+		this.#returning = null;
+		this.#sound.change(current);
+		sendSound(this.#voice.sender, this.#sound.track).catch(e => warn('could not send the song', e));
+	}
+
+	#stopSharing() {
+		this.#sharing = null;
+		this.#sound.clear();
+		this.#voice.sender.replaceTrack(null).catch(e => warn(e));
+	}
+
+	#soundChanged() {
+		if (!this.#sharing) return;
+		this.#report(player.now());
+		this.#onChange();
+	}
+
+	#report(current) {
+		const { uri, pos, playing, dur } = current;
+		if (uri !== this.#sharing) return;
+		this.#sound.follow(current);
+		const { stream, missing } = this.#sound;
+		send(this.#channel, { t: 'mine', uri, pos, playing, dur, at: Date.now() + this.#offset, stream, reason: missing?.reason });
+	}
+
+	#obey(control) {
+		if (!this.#sharing || !['pause', 'resume', 'seek'].includes(control?.do)) return;
+		player[control.do](control.pos);
+		this.#report(player.now());
+	}
+
+	#playForAll(before, current, { waiting, sought }) {
+		this.#audio.muted = true;
+		const uri = this.#sharing, now = Date.now();
+		if (!uri) return;
+		if (this.#returning) {
+			const back = current.uri === uri && current.playing;
+			if (!back && now < this.#returning.until) return;
+			if (back) player.seek(this.#returning.pos + now - this.#returning.at);
+			this.#returning = null;
+			if (back) return;
+		}
+		if (waiting) {
+			if (current.uri !== uri) this.#stopSharing();
+			return;
+		}
+		const key = noticed(before, current, player.commandedAt, now)?.name;
+		if (key && key !== 'resume' && !this.state.allowed) {
+			this.#onNotice(HOST_ONLY);
+			if (key === 'pause') return player.resume();
+			if (current.uri === uri) return player.seek(before.pos);
+			this.#returning = { pos: before.pos, at: now, until: now + RETURN_MS };
+			return player.play(uri).catch(e => warn('could not go back to the shared song', e));
+		}
+		if (current.uri === uri && !(before?.uri === uri && songOver(before, current, sought))) return this.#report(current);
+		this.#stopSharing();
+		player.pause();
+		if (key === 'previous') this.#control({ do: 'previous' });
+		else send(this.#channel, { t: 'done', uri });
+	}
+
+	#giveUp() {
+		if (this.gaveUp) return;
+		this.gaveUp = true;
+		this.#onChange();
+	}
+
 	#tick() {
 		if (!this.state || this.status !== 'connected') return;
-		const step = follow({ ...this.state, pos: this.position }, player.now(), this.#memory, Date.now());
-		this.#audio.muted = !step.stream;
-		this.#audio.volume = Math.min(1, Math.max(0, player.volume()));
-		if (step.action === 'play') Promise.resolve(player.play(step.uri)).catch(e => warn('could not play', step.uri, e));
-		else if (step.action === 'seek') player.seek(step.pos);
-		else if (step.action === 'pause') player.pause();
-		else if (step.action === 'resume') player.resume();
-		if (step.action === 'giveup' && !this.gaveUp) {
-			this.gaveUp = true;
-			this.#onChange();
+		const current = player.now(), now = Date.now();
+		const song = choose(current, this.#intent, now);
+		if (song) {
+			this.#picked = song.uri;
+			this.#control({ do: 'play', ...song });
 		}
+		const waiting = holding(this.state, this.#intent, now);
+		const before = this.#before, sought = player.commandedAt >= this.#beforeAt;
+		if (!waiting && !this.state.mine) this.#noticeMediaKey(current, now);
+		this.#before = current;
+		this.#beforeAt = now;
+		if (this.state.mine) return this.#playForAll(before, current, { waiting, sought });
+		if (this.#sharing) this.#stopSharing();
+		if (waiting || now < this.#patientUntil) return;
+		const step = follow({ ...this.state, pos: this.position }, current, this.#memory, now);
+		this.#audio.muted = !step.stream;
+		this.#audio.volume = player.volume();
+		if (step.action === 'play') player.play(step.uri).catch(e => warn('could not play', step.uri, e));
+		else if (step.action === 'giveup') this.#giveUp();
+		else if (step.action !== 'none') player[step.action](step.pos);
 	}
 }

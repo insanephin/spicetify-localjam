@@ -20,7 +20,7 @@ This also installs a small helper program that reads your local files. It starts
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/insanephin/spicetify-localjam/main/install.ps1))) -Guest
 ```
 
-**Update,** run the same command again. The host and friends should use the same version.
+**Update,** run the same command again. The host and friends must use the same version.
 
 **Uninstall:**
 
@@ -47,13 +47,19 @@ Click the LocalJam button (headphones icon) at the top of Spotify.
 - **Host:** click **Start Jam** and send the invite code to your friends.
 - **Friend:** paste the code and click **Join**.
 
+Friends can control the Jam too. Play a song, pause, seek or skip in your own Spotify and it happens for everyone. When someone else's local song is playing, use the card in the corner. To keep control to yourself, the host can turn off **Friends can control playback**.
+
+Anyone's local songs can be played for everyone. If you installed with `-Guest`, choose your music folder in LocalJam first.
+
+When a friend's song ends, the host's list goes on. Starting an album or playlist as a friend plays only its first song. In the last 15 seconds of a song, a friend's next and previous media keys are ignored.
+
 If you can't connect, turn on Tailscale on both PCs. The host then uses **Invite with Tailscale**, and the friend uses **Join with Tailscale**.
 
 AAC files (such as `.m4a`) can't be streamed. Only friends who have the same file will hear those songs.
 
 ## Connection and privacy
 
-Audio is sent over an encrypted direct connection. Public servers (PeerJS, and STUN servers from Google and Cloudflare) are used only to help the PCs find each other. They can see your IP addresses, but not your track information or audio. Share the invite code only with people you want to listen with.
+Audio is sent over an encrypted direct connection between the host and each friend. A friend's local song goes to the host, who passes it on to the others. Only the sound is sent, never the file or its location. Public servers (PeerJS, and STUN servers from Google and Cloudflare) are used only to help the PCs find each other. They can see your IP addresses, but not your track information or audio. Share the invite code only with people you want to listen with.
 
 ## Development
 

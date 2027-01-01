@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { follow, newMemory } from '../src/follow.js';
+import { follow, newMemory, positionAt } from '../src/follow.js';
 
 const A = { uri: 'spotify:track:aaa', title: 'A', artist: 'X', dur: 200_000, pos: 10_000, playing: true, stream: false };
 const B = { ...A, uri: 'spotify:track:bbb', title: 'B' };
@@ -50,4 +50,13 @@ test('gives up after three tries and starts over on the next track', () => {
 
 test('ignores addresses that are not playable', () => {
 	for (const uri of ['', 'spotify:app:x', 'https://example.com', 'spotify:track:a b']) assert.equal(run({ ...B, uri }, A).action, 'pause');
+});
+
+test('works out the position from when it was reported', () => {
+	const song = { pos: 5000, at: 1000, playing: true, dur: 60_000 };
+	assert.equal(positionAt(song, 3000), 7000);
+	assert.equal(positionAt({ ...song, playing: false }, 3000), 5000);
+	assert.equal(positionAt(song, 999_000), 60_000);
+	assert.equal(positionAt({ ...song, dur: 0 }, 99_000), 103_000);
+	assert.equal(positionAt(song, -99_000), 0);
 });

@@ -6,10 +6,17 @@ const MAX_TRIES = 3;
 
 export const PLAYABLE = /^spotify:(?:(?:track|episode):[A-Za-z0-9]+|local:\S+)$/;
 
+export const isLocal = uri => !!uri?.startsWith('spotify:local:');
+
 const same = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
 
-const sameTrack = (target, current) => current.uri === target.uri
+export const sameTrack = (target, current) => current.uri === target.uri
 	|| (!!target.title && same(target.title, current.title) && same(target.artist, current.artist) && Math.abs(target.dur - current.dur) < 2000);
+
+export function positionAt({ pos, at, playing, dur }, now) {
+	const reached = pos + (playing ? now - at : 0);
+	return Math.max(0, dur ? Math.min(reached, dur) : reached);
+}
 
 export const newMemory = () => ({ uri: null, tries: 0, playAt: -Infinity, seekAt: -Infinity });
 

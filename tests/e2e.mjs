@@ -7,6 +7,7 @@ import { connect } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
+import { deriveRoom, parseCode } from '../src/codes.js';
 
 const CHROME = process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const work = mkdtempSync(join(tmpdir(), 'localjam-'));
@@ -42,26 +43,47 @@ window.RTCPeerConnection = class extends Real {
 	}
 };
 const tracks = {
-	'spotify:track:one': ['One', 180000], 'spotify:track:two': ['Two', 180000], 'spotify:local:Me::tone:60': ['tone', 60000], 'spotify:local:Me::gone:60': ['gone', 60000], 'spotify:local:Me::Other+Name:60': ['Other Name', 60000],
+	'spotify:track:one': ['One', 180000], 'spotify:track:two': ['Two', 180000], 'spotify:track:three': ['Three', 180000], 'spotify:track:four': ['Four', 180000], 'spotify:track:bad': ['Bad', 180000],
+	'spotify:local:Me::tone:60': ['tone', 60000], 'spotify:local:Me::gone:60': ['gone', 60000], 'spotify:local:Me::Other+Name:60': ['Other Name', 60000],
 };
-const s = window.sim = { uri: 'spotify:track:one', base: 0, since: Date.now(), playing: false, refuse: [] };
+const s = window.sim = { uri: params.has('empty') ? null : 'spotify:track:one', base: 0, since: Date.now(), playing: false, refuse: [], list: [], at: -1, queue: [], past: [], repeat: false, owns: [], lag: 250 };
 const handlers = {};
 const fire = e => (handlers[e] || []).forEach(h => h());
-const pos = () => s.base + (s.playing ? Date.now() - s.since : 0);
+const length = () => tracks[s.uri]?.[1] ?? 0;
+const pos = () => Math.min(length(), s.base + (s.playing ? Date.now() - s.since : 0));
 const set = (b, p) => { s.base = b; s.since = Date.now(); s.playing = p; };
+const start = u => { if (s.uri) s.past.push(s.uri); s.uri = u; set(0, true); fire('songchange'); };
+const upcoming = () => s.queue[0] ?? s.list[s.at + 1];
+const advance = () => { for (;;) { const u = s.queue.shift() ?? s.list[++s.at]; if (!u) { set(0, false); return fire('onplaypause'); } if (!s.refuse.includes(u)) return start(u); } };
+const back = () => { if (pos() > 3000 || !s.past.length) return set(0, s.playing); s.uri = s.past.pop(); set(0, true); fire('songchange'); };
+const pause = p => { set(pos(), !p); fire('onplaypause'); };
+setInterval(() => { if (s.playing && pos() >= length()) s.repeat ? set(0, true) : advance(); }, 50);
+s.key = k => ({ pause: () => pause(true), play: () => pause(false), next: advance, previous: back })[k]();
+const later = run => new Promise(done => setTimeout(() => done(run()), s.lag));
+const origin = Object.create({
+	async play({ uri }) { calls.push('play:' + uri); if (s.refuse.includes(uri)) throw new Error('refused'); await later(() => start(uri)); },
+	async resume() { calls.push('resume'); await later(() => pause(false)); },
+	async pause() { calls.push('pause'); await later(() => pause(true)); },
+	async skipToNext() { calls.push('next'); await later(advance); },
+	async skipToPrevious() { calls.push('previous'); await later(back); },
+	async seekTo(ms) { calls.push('seek'); await later(() => set(ms, s.playing)); },
+	async seekBy(ms) { calls.push('seek'); await later(() => set(pos() + ms, s.playing)); },
+	async playAsNextInQueue(items) { calls.push('insert:' + items[0].uri); s.queue.unshift(items[0].uri); },
+	getQueue: () => ({ queued: [] }),
+});
 window.Spicetify = {
 	Player: {
-		get data() { const [title] = tracks[s.uri]; return { item: { uri: s.uri, metadata: { title, artist_name: 'Me' } } }; },
-		getDuration: () => tracks[s.uri][1], getProgress: pos, isPlaying: () => s.playing, getVolume: () => 0.5, getMute: () => false,
-		playUri: async u => { calls.push('play:' + u); if (s.refuse.includes(u)) throw new Error('refused'); s.uri = u; set(0, true); fire('songchange'); },
-		play: () => { calls.push('resume'); set(pos(), true); fire('onplaypause'); },
-		pause: () => { calls.push('pause'); set(pos(), false); fire('onplaypause'); },
-		seek: ms => { calls.push('seek'); set(ms, s.playing); },
+		origin,
+		get data() { return s.uri && { item: { uri: s.uri, metadata: { title: tracks[s.uri][0], artist_name: 'Me' } }, nextItems: upcoming() ? [{ uri: upcoming() }] : [], previousItems: s.past.map(uri => ({ uri })) }; },
+		getDuration: length, getProgress: pos, isPlaying: () => s.playing, getVolume: () => 0.5, getMute: () => false,
+		playUri: async uri => await origin.play({ uri }, {}, {}),
+		play: () => { origin.resume(); }, pause: () => { origin.pause(); }, next: () => { origin.skipToNext(); }, back: () => { origin.skipToPrevious(); }, seek: ms => { origin.seekTo(ms); },
 		addEventListener: (e, h) => (handlers[e] ||= []).push(h),
 		removeEventListener: (e, h) => (handlers[e] = (handlers[e] || []).filter(x => x !== h)),
 	},
 	Platform: {
 		LocalFilesAPI: { _client: { getLocalFilePath: async ({ uri }) => {
+			if (params.has('lacks') && !s.owns.includes(uri)) return {};
 			if (params.has('path')) return { filePath: params.get('path') };
 			if (uri.includes('tone')) throw new Error('unavailable');
 			return { filePath: uri.includes('Other') ? 'D:\\\\Songs\\\\music\\\\tone.wav' : 'D:\\\\Elsewhere\\\\gone.mp3' };
@@ -75,6 +97,9 @@ const media = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')
 Object.defineProperty(HTMLMediaElement.prototype, 'src', { ...media, set(v) { if (!v.startsWith('blob:')) media.set.call(this, v); } });
 const RealAudio = Audio; window.audios = [];
 window.Audio = function () { const a = new RealAudio(); audios.push(a); return a; };
+window.received = []; window.channels = new Set();
+const channelMessage = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'data').get;
+RTCDataChannel.prototype.addEventListener = new Proxy(RTCDataChannel.prototype.addEventListener, { apply(target, self, [type, run]) { channels.add(self); return Reflect.apply(target, self, [type, type === 'message' ? e => (received.push(channelMessage.call(e)), run(e)) : run]); } });
 window.hear = async () => {
 	const a = audios.find(x => x.srcObject);
 	if (!a || a.muted) return { muted: true };
@@ -243,8 +268,11 @@ async function inviteScenario() {
 		return loud.slice(5).filter(v => v < 0.05).length;
 	})()`;
 	assert.equal(await guest.run(level), 0, 'the stream has gaps');
+	await host.run('document.querySelector(".localjam input[type=checkbox]").click()');
+	await guest.until('localjam.guest.state.allowed === false');
 	await guest.run('Spicetify.Player.play()');
-	await guest.until('!sim.playing');
+	await sleep(1000);
+	assert.ok(await guest.run('!sim.playing') && await host.run('sim.playing'));
 	await host.run('Spicetify.Player.pause()');
 	await sleep(1500);
 	assert.equal((await guest.run('hear()')).left, 0);
@@ -255,7 +283,7 @@ async function inviteScenario() {
 	await host.until('localjam.host.missing?.title === "gone"');
 	await guest.until('localjam.guest.gaveUp', 20_000);
 	assert.equal((await guest.run('calls')).filter(c => c === 'play:spotify:local:Me::gone:60').length, 3);
-	assert.match(await host.run('localjam.host.missing.reason'), /D:\\Elsewhere\\gone\.mp3/);
+	assert.match(await host.run('localjam.host.missing.place'), /D:\\Elsewhere\\gone\.mp3/);
 	console.log('ok missing file is reported and not retried forever');
 
 	await host.run('Spicetify.Player.playUri("spotify:local:Me::Other+Name:60")');
@@ -282,6 +310,344 @@ async function inviteScenario() {
 	await guest.until('!document.querySelector(".localjam-card img").hidden', 3000);
 	console.log('ok joining in the middle of a local song shows its cover');
 	await Promise.all([host.close(), guest.close()]);
+}
+
+async function joinJam(host, guest) {
+	await guest.run(`type("Invite code", ${JSON.stringify(await host.run('localjam.host.invite'))})`);
+	await guest.run('press("Join")');
+	await guest.until('localjam.guest?.status === "connected" && localjam.guest.state');
+}
+
+const playing = uri => `sim.uri === "${uri}" && sim.playing`;
+const ONE = 'spotify:track:one', TWO = 'spotify:track:two', THREE = 'spotify:track:three', FOUR = 'spotify:track:four', BAD = 'spotify:track:bad';
+
+async function controlScenario() {
+	const host = await openPage('name=Host&empty'), guest = await openPage('name=Friend');
+	await host.run('press("Start Jam")');
+	await host.until('localjam.host?.online');
+	await joinJam(host, guest);
+	const both = async uri => { await host.until(playing(uri)); await guest.until(playing(uri)); };
+
+	await guest.run(`Spicetify.Player.playUri("${TWO}")`);
+	await both(TWO);
+	console.log('ok a friend can start the first song');
+
+	await host.run(`void Object.assign(sim, { list: ["${ONE}", "${TWO}", "${THREE}"], at: 0, queue: [] })`);
+	await host.run(`Spicetify.Player.playUri("${ONE}")`);
+	await both(ONE);
+	await guest.run('void (calls.length = 0)');
+	await guest.run(`Spicetify.Player.playUri("${FOUR}")`);
+	await both(FOUR);
+	await sleep(1500);
+	assert.ok(!(await guest.run('calls')).includes('play:' + ONE), 'the friend went back to the old song');
+	assert.equal((await guest.run('calls')).filter(c => c === 'play:' + FOUR).length, 1, 'the friend restarted the chosen song');
+	console.log('ok a friend changes the song without falling back');
+
+	await guest.run('Spicetify.Player.seek(60000)');
+	await host.until('Math.abs(Spicetify.Player.getProgress() - 60000) < 5000');
+	await guest.run('Spicetify.Player.pause()');
+	await host.until('!sim.playing');
+	await guest.until('!sim.playing');
+	await guest.run('Spicetify.Player.play()');
+	await both(FOUR);
+	await guest.run('Spicetify.Player.next()');
+	await both(TWO);
+	console.log('ok a friend seeks, pauses, resumes and skips in the host list');
+
+	await sleep(3000);
+	await guest.run('sim.key("pause")');
+	await host.until('!sim.playing');
+	assert.equal(await guest.run('sim.playing'), false);
+	await sleep(3000);
+	await guest.run('sim.key("play")');
+	await both(TWO);
+	await sleep(3000);
+	await guest.run(`void (sim.list = ["${ONE}"], sim.at = -1)`);
+	await guest.run('sim.key("next")');
+	await both(THREE);
+	console.log('ok media keys reach the Jam');
+
+	await sleep(3000);
+	await guest.run(`void (sim.list = ["${ONE}"], sim.at = -1, sim.base += 166000)`);
+	await sleep(50);
+	await guest.run('sim.key("next")');
+	await sleep(2000);
+	assert.equal(await host.run('sim.uri'), THREE);
+	await guest.until(playing(THREE));
+	console.log('ok a song that ends early on a friend does not move the Jam');
+
+	await guest.run(`(async () => { sim.lag = 700; Spicetify.Player.playUri("${FOUR}"); await new Promise(r => setTimeout(r, 500)); Spicetify.Player.playUri("${TWO}"); })()`);
+	await sleep(1500);
+	await both(TWO);
+	await sleep(1500);
+	assert.ok(await host.run(playing(TWO)) && await guest.run(playing(TWO)));
+	console.log('ok the last of two quick picks wins');
+
+	await guest.run('void (sim.lag = 250)');
+	await sleep(2000);
+	await guest.run('Spicetify.Player.seek(65000)');
+	await guest.until('Math.abs(Spicetify.Player.getProgress() - 65000) < 5000');
+	await sleep(3000);
+	await host.run('void (sim.lag = 900)');
+	await guest.run(`Spicetify.Player.playUri("${TWO}")`);
+	await guest.until('Spicetify.Player.getProgress() < 1000');
+	for (let i = 0; i < 25; i++) { await sleep(100); assert.ok(await guest.run('Spicetify.Player.getProgress() < 10000'), 'the restarted song jumped back'); }
+	assert.ok(await host.run('Spicetify.Player.getProgress() < 10000'));
+	await host.run('void (sim.lag = 250)');
+	console.log('ok picking the current song restarts it once');
+
+	await host.run(`void sim.refuse.push("${BAD}")`);
+	await host.run(`void (sim.list = ["${ONE}", "${TWO}"], sim.at = -1)`);
+	await guest.run(`Spicetify.Player.playUri("${BAD}")`);
+	await host.until(playing(ONE));
+	await guest.until(playing(ONE), 8000);
+	console.log('ok a song the host cannot play does not strand the friend');
+
+	await host.run('document.querySelector(".localjam input[type=checkbox]").click()');
+	await guest.until('localjam.guest.state.allowed === false');
+	await guest.run('Spicetify.Player.pause()');
+	await guest.run(`Spicetify.Player.playUri("${TWO}")`);
+	await sleep(500);
+	assert.ok(await guest.run(playing(ONE)), 'a blocked button changed the friend');
+	await guest.run('sim.key("pause")');
+	await guest.until(playing(ONE), 3000);
+	assert.ok(await host.run(playing(ONE)), 'a friend without control changed the host');
+	assert.ok((await guest.run('notes')).includes('Only the host can control this Jam.'));
+	await guest.run('(localjam.guest.state.allowed = true, Spicetify.Player.pause())');
+	await sleep(1000);
+	assert.ok(await host.run(playing(ONE)), 'the host obeyed a friend without control');
+	assert.ok(await guest.run(playing(ONE)));
+	console.log('ok the host can turn control off');
+	await Promise.all([host.close(), guest.close()]);
+}
+
+const TONE = 'spotify:local:Me::tone:60', OTHER = 'spotify:local:Me::Other+Name:60', GONE = 'spotify:local:Me::gone:60';
+const at = ms => `Math.abs(Spicetify.Player.getProgress() - ${ms}) < 5000`;
+
+async function jamWithFriends(...names) {
+	const [host, ...friends] = await Promise.all(['name=Host&lacks', ...names.map(n => `name=${n}`)].map(openPage));
+	await chooseFolder(friends[0], [join(work, 'music')]);
+	await host.run(`void Object.assign(sim, { list: ["${ONE}", "${TWO}", "${THREE}"], at: 0 })`);
+	await host.run('press("Start Jam")');
+	await host.until('localjam.host?.online');
+	await host.run('Spicetify.Player.play()');
+	for (const friend of friends) await joinJam(host, friend);
+	await Promise.all(friends.map(f => f.until(playing(ONE))));
+	return [host, ...friends];
+}
+
+async function cardScenario() {
+	const [host, a, b] = await jamWithFriends('A', 'B');
+	const card = label => `document.querySelector('.localjam-card [aria-label="${label}"]')`;
+	const shown = '!document.querySelector(".localjam-card").hidden';
+	await a.run(`Spicetify.Player.playUri("${TONE}")`);
+	await Promise.all([host.until(shown), b.until(shown)]);
+	assert.equal(await a.run(shown), false);
+	await b.run(`${card('Pause')}.click()`);
+	await a.until('!sim.playing');
+	await b.until(card('Play'));
+	await host.until(card('Play'));
+	await host.run(`${card('Play')}.click()`);
+	await a.until('sim.playing');
+	await b.run(`(bar => { bar.focus(); bar.value = 40000; bar.dispatchEvent(new Event('input', { bubbles: true })); })(${card('Seek')})`);
+	await sleep(1300);
+	assert.equal(await b.run(`${card('Seek')}.value`), '40000', 'the bar moved while it was being dragged');
+	assert.ok(await a.run('Spicetify.Player.getProgress() < 20000'), 'dragging already moved the song');
+	await b.run(`${card('Seek')}.dispatchEvent(new Event('change', { bubbles: true }))`);
+	await a.until(at(40000));
+	await b.until(`Number(${card('Seek')}.value) > 40500`);
+	await b.run(`(bar => { bar.dispatchEvent(new Event('input')); bar.dispatchEvent(new PointerEvent('pointerup')); })(${card('Seek')})`);
+	const held = await b.run(`Number(${card('Seek')}.value)`);
+	await b.until(`Number(${card('Seek')}.value) > ${held}`, 4000);
+	assert.match(await b.run(`${card('Seek')}.getAttribute('aria-valuetext')`), /^0:4\d of 1:00$/);
+	console.log('ok the song card controls the Jam');
+
+	await host.run('localjam.host.setAllowed(false)');
+	await b.until(`${card('Seek')}.disabled`);
+	assert.equal(await b.run('[...document.querySelectorAll(".localjam-card button")].filter(x => x.checkVisibility()).length'), 0);
+	assert.ok(await host.run(`!${card('Seek')}.disabled && ${card('Next')}.checkVisibility()`));
+	await host.run('localjam.host.setAllowed(true)');
+	await b.until(`${card('Next')}.checkVisibility()`);
+	await b.run(`${card('Next')}.click()`);
+	await host.until(playing(TWO));
+	await b.until(playing(TWO));
+	await Promise.all([host, b].map(p => p.until(`!(${shown})`)));
+	console.log('ok the song card follows the switch and goes away');
+
+	await a.run(`Spicetify.Player.playUri("${GONE}")`);
+	await a.until("document.querySelector('.localjam').innerText.includes(\"Can't send 'gone'\")");
+	assert.ok(await a.run("document.querySelector('.localjam').innerText.includes('Choose folder')"));
+	console.log('ok a friend sees why a song is not sent');
+	await Promise.all([host, a, b].map(p => p.close()));
+}
+
+async function slowScenario() {
+	const [host, a] = await jamWithFriends('A');
+	await sleep(3000);
+	await a.run(`(sim.lag = 5600, Spicetify.Player.playUri("${FOUR}"), sim.lag = 250)`);
+	await a.until(playing(FOUR), 8000);
+	await sleep(1500);
+	assert.ok(await host.run(playing(ONE)), 'a late song moved the Jam');
+	await a.until(playing(ONE));
+	console.log('ok a song that starts too late does not skip the Jam');
+
+	await a.run(`Spicetify.Player.playUri("${TONE}")`);
+	await host.until('localjam.host.guestSong && !sim.playing');
+	await sleep(3000);
+	await host.run('void (sim.lag = 600)');
+	await host.run('Spicetify.Player.next()');
+	await a.run(`Spicetify.Player.playUri("${OTHER}")`);
+	await host.until('localjam.host.guestSong?.title === "Other Name"');
+	await sleep(3500);
+	assert.equal(await host.run('localjam.host.guestSong?.title'), 'Other Name');
+	assert.equal(await host.run('sim.playing'), false);
+	await host.run('void (sim.lag = 250)');
+	console.log('ok a song picked right after a skip stays');
+
+	await host.run('localjam.host.setAllowed(false)');
+	await a.until('localjam.guest.state.allowed === false');
+	await a.run('sim.key("pause")');
+	await a.until('sim.playing', 2000);
+	assert.ok(await host.run('localjam.host.heard.playing'));
+	await sleep(3000);
+	const before = await a.run('Spicetify.Player.getProgress()');
+	await a.run(`void (sim.list = ["${ONE}"], sim.at = -1)`);
+	await a.run('sim.key("next")');
+	await a.until(`${playing(OTHER)} && Spicetify.Player.getProgress() > ${before - 1000}`, 4000);
+	await sleep(1000);
+	assert.equal(await host.run('localjam.host.heard?.title'), 'Other Name');
+	assert.ok(await host.run('localjam.host.heard.playing'));
+	await sleep(2500);
+	const far = await a.run('Spicetify.Player.getProgress()');
+	await a.run('sim.key("previous")');
+	await a.until(`${playing(OTHER)} && Spicetify.Player.getProgress() > ${far - 1000}`, 3000);
+	console.log('ok the switch also holds for the friend whose song is playing');
+	await Promise.all([host.close(), a.close()]);
+}
+
+async function shareScenario() {
+	const [host, a, b] = await jamWithFriends('A', 'B');
+	await a.run(`Spicetify.Player.playUri("${TONE}")`);
+	await host.until('localjam.host.guestSong && !sim.playing');
+	await b.until('localjam.guest.streaming && !sim.playing');
+	await sleep(2500);
+	const [hostHears, bHears, aHears] = await Promise.all([host, b, a].map(p => p.run('hear()')));
+	near(hostHears.left, 440); near(hostHears.right, 1500);
+	near(bHears.left, 440); near(bHears.right, 1500);
+	assert.equal(hostHears.volume, 0.5);
+	assert.equal(aHears.muted, true);
+	assert.ok(await a.run(playing(TONE)));
+	assert.equal(await a.run('localjam.guest.heard'), null);
+	await host.until('localjam.host.heard.image');
+	await b.until('localjam.guest.heard.image');
+	assert.deepEqual(await host.run('(({ title, playing, controls }) => ({ title, playing, controls }))(localjam.host.heard)'), { title: 'tone', playing: true, controls: true });
+	console.log("ok a friend's local song reaches the host and the other friend in stereo");
+
+	await b.run('localjam.guest.press({ name: "pause" })');
+	await a.until('!sim.playing');
+	await host.until('!localjam.host.heard.playing');
+	await b.run('Spicetify.Player.play()');
+	await a.until('sim.playing');
+	await b.run('localjam.guest.press({ name: "seek", pos: 40000 })');
+	await a.until(at(40000));
+	await sleep(1500);
+	near((await b.run('hear()')).left, 880);
+	assert.equal(await b.run('sim.playing'), false);
+	await host.run('Spicetify.Player.play()');
+	await a.until('!sim.playing');
+	assert.equal(await host.run('sim.playing'), false);
+	await host.run('sim.key("play")');
+	await a.until('sim.playing');
+	await host.until('!sim.playing');
+	await a.run('Spicetify.Player.seek(5000)');
+	console.log('ok anyone can control a shared song');
+
+	const c = await openPage('name=C');
+	await joinJam(host, c);
+	await c.until('localjam.guest.heard?.image');
+	await sleep(1500);
+	near((await c.run('hear()')).right, 1500);
+	await c.run('press("Leave")');
+	await host.until('localjam.host.guests.length === 2');
+	console.log('ok joining during a shared song');
+
+	await host.run('localjam.host.setAllowed(false)');
+	await b.until('localjam.guest.heard.controls === false');
+	await b.run('localjam.guest.press({ name: "pause" })');
+	await sleep(700);
+	assert.ok(await a.run(playing(TONE)) && await host.run('localjam.host.heard.playing'));
+	await host.run('localjam.host.setAllowed(true)');
+	await a.until('localjam.guest.state.allowed');
+	console.log('ok a shared song keeps playing when control is turned off');
+
+	await a.run(`Spicetify.Player.playUri("${ONE}")`);
+	await host.until(playing(ONE));
+	await sleep(500);
+	await a.run(`(async () => { sim.lag = 700; Spicetify.Player.playUri("${TONE}"); await new Promise(r => setTimeout(r, 500)); Spicetify.Player.playUri("${OTHER}"); })()`);
+	await host.until('localjam.host.heard?.title === "Other Name"');
+	await b.until('localjam.guest.heard?.title === "Other Name"');
+	await sleep(1500);
+	assert.equal(await host.run('localjam.host.heard?.title'), 'Other Name');
+	assert.equal(await a.run('sim.uri'), OTHER);
+	near((await b.run('hear()')).right, 1500);
+	console.log('ok only the last of two quick picks plays');
+	await Promise.all([host, a, b, c].map(p => p.close()));
+}
+
+async function handoverScenario() {
+	const [host, a] = await jamWithFriends('A');
+	const share = async uri => { await a.run(`Spicetify.Player.playUri("${uri}")`); await host.until(`localjam.host.guestSong?.uri === "${uri}" && !sim.playing`); await a.until('localjam.guest.state.mine'); };
+	const both = async uri => { await host.until(playing(uri)); await a.until(playing(uri)); assert.equal(await host.run('localjam.host.guestSong'), null); };
+
+	await share(TONE);
+	await a.run('void (sim.repeat = true)');
+	await a.run('Spicetify.Player.seek(58500)');
+	await both(TWO);
+	await a.run('void (sim.repeat = false)');
+	assert.equal((await host.run('hear()')).muted, true);
+	console.log("ok the host list goes on when a friend's song ends");
+
+	await host.run('Spicetify.Player.seek(30000)');
+	await sleep(700);
+	await share(TONE);
+	await host.run('Spicetify.Player.back()');
+	await both(TWO);
+	assert.ok(await host.run(at(30000)));
+	await share(TONE);
+	await host.run(`Spicetify.Player.playUri("${FOUR}")`);
+	await both(FOUR);
+	console.log('ok the host goes back or picks another song');
+
+	await share(GONE);
+	await host.until('localjam.host.missing?.title === "gone"');
+	await a.until('localjam.guest.missing?.title === "gone"');
+	assert.match(await a.run('localjam.guest.missing.place'), /Elsewhere/);
+	assert.ok(!(await host.run('document.body.innerText + notes.join() + received.join()')).includes('Elsewhere'));
+	console.log("ok an unsendable song is reported without the friend's file location");
+
+	await host.run(`void sim.owns.push("${OTHER}")`);
+	await a.run(`Spicetify.Player.playUri("${OTHER}")`);
+	await host.until(playing(OTHER));
+	assert.equal(await host.run('localjam.host.guestSong'), null);
+	console.log('ok the host plays its own copy when it has one');
+
+	await host.run(`void sim.owns.push("${TONE}")`);
+	await host.run(`Spicetify.Player.playUri("${TONE}")`);
+	await a.until(playing(TONE));
+	await sleep(1000);
+	await host.run(`void (received.length = 0, channels.forEach(c => c.readyState === "open" && c.send(JSON.stringify({ t: "share", uri: "${TONE}" }))))`);
+	await host.until('received.some(m => /"t":"(done|mine)"/.test(m))');
+	await sleep(700);
+	assert.ok(!(await host.run('received.join()')).includes('"t":"mine"'), 'the friend sent a song they did not pick');
+	console.log("ok a host can't take the sound of a local song the friend didn't pick");
+
+	await share(TONE);
+	await a.run('press("Leave")');
+	await host.until(playing(THREE));
+	await sleep(500);
+	assert.ok(await a.run(playing(TONE)), 'the friend who left was stopped');
+	console.log('ok the host list goes on when the friend leaves');
+	await Promise.all([host.close(), a.close()]);
 }
 
 async function helperScenario() {
@@ -363,7 +729,8 @@ async function strangerScenario() {
 	const host = await openPage('name=Host'), stranger = await openPage('name=Stranger');
 	await host.run('press("Start Jam")');
 	await host.until('localjam.host?.online');
-	const address = [...boxes.keys()].at(-1);
+	const { address } = await deriveRoom(parseCode(await host.run('localjam.host.invite')).secret);
+	assert.ok(boxes.has(address));
 	const result = await stranger.run(`(async () => {
 		const ws = new WebSocket(location.origin.replace('http', 'ws') + '/peerjs?id=stranger');
 		const pc = new RTCPeerConnection({ iceServers: [] }), got = [];
@@ -423,8 +790,8 @@ let failed = false;
 try {
 	mkdirSync(join(work, 'music'));
 	wav(join(work, 'music', 'tone.wav'));
-	const scenarios = { invite: inviteScenario, address: addressScenario, stranger: strangerScenario, helper: helperScenario, live: liveScenario };
-	const chosen = process.argv.length > 2 ? process.argv.slice(2) : ['invite', 'address', 'stranger', 'helper'];
+	const scenarios = { invite: inviteScenario, control: controlScenario, share: shareScenario, handover: handoverScenario, card: cardScenario, slow: slowScenario, address: addressScenario, stranger: strangerScenario, helper: helperScenario, live: liveScenario };
+	const chosen = process.argv.length > 2 ? process.argv.slice(2) : ['invite', 'control', 'share', 'handover', 'card', 'slow', 'address', 'stranger', 'helper'];
 	const results = await Promise.allSettled(chosen.map(name => scenarios[name]()));
 	for (const r of results) if (r.status === 'rejected') (failed = true, console.error('FAILED', r.reason));
 	if (problems.length) (failed = true, console.error('page errors', problems));

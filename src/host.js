@@ -1,12 +1,11 @@
 import { deriveRoom, inviteCode, makeSecret, openCode, packCode, prove, proven } from './codes.js';
-import { helper } from './helper.js';
-import { addAddress, describe, newPeer } from './link.js';
+import { isLocal, positionAt } from './follow.js';
+import { addAddress, BUFFER_MS, describe, newPeer, playStream, send, sendSound } from './link.js';
 import { warn } from './log.js';
 import { openMailbox } from './mailbox.js';
 import { player } from './player.js';
-import { cleanName, number, PROTOCOL, TICK_MS } from './protocol.js';
-import { Streamer } from './streamer.js';
-import { readTags } from './tags.js';
+import { cleanName, number, PROTOCOL, readArt, readControl, readState, text, TICK_MS } from './protocol.js';
+import { LocalSound } from './sound.js';
 
 const MAX_GUESTS = 10;
 const MAX_PEERS = 20;
@@ -14,52 +13,64 @@ const JOIN_MS = 30_000;
 const DIRECT_JOIN_MS = 10 * 60_000;
 const GOODBYE_MS = 300;
 const REFUSED_MS = 1000;
-const ART_SIDE = 300;
-const MAX_BITRATE = 256_000;
-
-async function coverOf(file) {
-	const { picture } = await readTags(file, { picture: true });
-	if (!picture) return null;
-	const bitmap = await createImageBitmap(picture);
-	const scale = Math.min(1, ART_SIDE / Math.max(bitmap.width, bitmap.height));
-	const canvas = document.createElement('canvas');
-	canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-	canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-	canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-	bitmap.close();
-	return canvas.toDataURL('image/jpeg', 0.85);
-}
+const SILENT_MS = 10_000;
+const SETTLED_MS = 2500;
 
 export class Host {
 	online = false;
-	missing = null;
+	allowed = true;
 	#peers = new Map();
-	#streamer = new Streamer();
-	#track = { uri: null, stream: false, art: null };
+	#sound;
+	#audio = new Audio();
+	#guestSong = null;
 	#secret = makeSecret();
 	#name;
-	#library;
 	#onChange;
 	#timer;
 	#unlisten;
+	#ignoreUser;
 	#mailbox;
 	#stopped = false;
+	#turn = 0;
+	#starting = Promise.resolve();
 
 	constructor({ name, library, onChange }) {
 		this.#name = cleanName(name);
-		this.#library = library;
+		this.#sound = new LocalSound(library, { onChange: () => this.#soundChanged(), onArt: art => this.#broadcast({ t: 'art', ...art }) });
 		this.#onChange = onChange;
 		this.invite = inviteCode(this.#secret);
 	}
 
+	get missing() {
+		return (this.#guestSong ?? this.#sound).missing;
+	}
+
+	get guestSong() {
+		if (!this.#guestSong) return null;
+		const { uri, title, artist, dur, pos, at, playing, stream } = this.#guestSong;
+		return { uri, title, artist, dur, pos, at, playing, stream };
+	}
+
+	get heard() {
+		const song = this.#guestSong;
+		if (!song) return null;
+		const { title, artist, dur, playing } = song;
+		return { title, artist, dur, pos: positionAt(song, Date.now()), playing, image: song.art?.image ?? '', controls: true };
+	}
+
 	get guests() {
-		return [...this.#peers.values()].filter(p => p.greeted).map(p => p.name);
+		return this.#greeted.map(p => p.name);
+	}
+
+	get #greeted() {
+		return [...this.#peers.values()].filter(p => p.greeted);
 	}
 
 	async start() {
 		const tick = () => this.#tick();
 		this.#timer = setInterval(tick, TICK_MS);
 		this.#unlisten = player.listen(tick);
+		this.#ignoreUser = player.intercept(command => this.#pressed(command));
 		tick();
 		const { address, key } = await deriveRoom(this.#secret);
 		if (this.#stopped) return;
@@ -88,23 +99,36 @@ export class Host {
 		this.#stopped = true;
 		clearInterval(this.#timer);
 		this.#unlisten?.();
+		this.#ignoreUser?.();
+		this.#audio.srcObject = null;
 		this.#mailbox?.close();
 		this.#broadcast({ t: 'bye' });
 		const peers = [...this.#peers.values()];
 		this.#peers.clear();
 		setTimeout(() => {
 			peers.forEach(p => p.pc.close());
-			this.#streamer.close();
+			this.#sound.close();
 		}, GOODBYE_MS);
 	}
 
+	setAllowed(allowed) {
+		this.allowed = allowed;
+		this.#broadcastState();
+		this.#onChange();
+	}
+
+	press({ name, pos }) {
+		this.#perform({ do: name, pos });
+	}
+
 	reloadTrack() {
-		this.#track.uri = null;
+		if (this.#guestSong) return;
+		this.#sound.clear();
 		this.#tick();
 	}
 
-	async answerRequest(text, address) {
-		const offer = await openCode('offer', text, 'This is not a request code from a friend.');
+	async answerRequest(request, address) {
+		const offer = await openCode('offer', request, 'This is not a request code from a friend.');
 		const answer = await this.#admit(offer, { key: null });
 		if (!answer) throw new Error("This code can't be used to connect. Ask your friend for a new request code.");
 		return packCode('answer', { id: offer.id, sdp: addAddress(answer, address) });
@@ -117,9 +141,9 @@ export class Host {
 		if (this.#peers.size >= MAX_PEERS) return null;
 
 		const pc = newPeer({ direct: !key });
-		const peer = { pc, key, name: cleanName(''), greeted: false, answer: null, channel: null };
+		const peer = { id: offer.id, pc, key, name: cleanName(''), greeted: false, answer: null, channel: null };
 		this.#peers.set(offer.id, peer);
-		const remove = () => this.#remove(offer.id, peer);
+		const remove = () => this.#remove(peer);
 		peer.expiry = setTimeout(remove, key ? JOIN_MS : DIRECT_JOIN_MS);
 		pc.addEventListener('connectionstatechange', () => {
 			if (peer.greeted && pc.connectionState === 'failed') remove();
@@ -127,14 +151,15 @@ export class Host {
 		pc.addEventListener('datachannel', ({ channel }) => {
 			if (peer.channel) return;
 			peer.channel = channel;
-			channel.addEventListener('message', e => this.#onMessage(peer, e.data, remove));
+			channel.addEventListener('message', e => this.#onMessage(peer, e.data));
 			channel.addEventListener('close', remove);
 		});
 		try {
 			await pc.setRemoteDescription({ type: 'offer', sdp: offer.sdp });
 			peer.audio = pc.getTransceivers().find(t => t.receiver.track.kind === 'audio');
 			if (!peer.audio) throw new Error('the guest did not ask for audio');
-			peer.audio.direction = 'sendonly';
+			peer.audio.direction = 'sendrecv';
+			peer.audio.receiver.jitterBufferTarget = BUFFER_MS;
 			peer.answer = await describe(pc);
 		} catch (e) {
 			remove();
@@ -143,45 +168,46 @@ export class Host {
 		return peer.answer;
 	}
 
-	async #greet(peer, hello, remove) {
+	async #greet(peer, hello) {
 		if (peer.checked) return;
 		peer.checked = true;
 		const { pc, key } = peer;
 		const descriptions = [pc.remoteDescription.sdp, pc.localDescription.sdp];
-		if (key && !await proven(key, 'guest', ...descriptions, hello.proof)) return remove();
+		if (key && !await proven(key, 'guest', ...descriptions, hello.proof)) return this.#remove(peer);
 		const proof = key && await prove(key, 'host', ...descriptions);
-		const refusal = hello.v !== PROTOCOL ? 'version' : this.guests.length >= MAX_GUESTS ? 'full' : null;
+		const refusal = hello.v !== PROTOCOL ? 'version' : this.#greeted.length >= MAX_GUESTS ? 'full' : null;
 		if (refusal) {
-			this.#send(peer, { t: 'refused', reason: refusal });
-			setTimeout(remove, REFUSED_MS);
+			send(peer.channel, { t: 'refused', reason: refusal });
+			setTimeout(() => this.#remove(peer), REFUSED_MS);
 			return;
 		}
 		clearTimeout(peer.expiry);
-		this.#send(peer, { t: 'welcome', name: this.#name, proof });
+		send(peer.channel, { t: 'welcome', name: this.#name, proof });
 		peer.greeted = true;
-		this.#send(peer, this.#state());
-		if (this.#track.art) this.#send(peer, this.#track.art);
+		send(peer.channel, this.#state(peer));
+		const { art } = this.#guestSong ?? this.#sound;
+		if (art) send(peer.channel, { t: 'art', ...art });
 		this.#onChange();
-
-		const sender = peer.audio.sender;
-		await sender.replaceTrack(this.#streamer.track);
-		const parameters = sender.getParameters();
-		parameters.encodings.forEach(e => (e.maxBitrate = MAX_BITRATE));
-		await sender.setParameters(parameters);
+		await sendSound(peer.audio.sender, this.#sound.track);
 	}
 
-	#remove(id, peer) {
+	#remove(peer) {
 		clearTimeout(peer.expiry);
 		peer.pc.close();
-		if (this.#peers.get(id) === peer && this.#peers.delete(id)) this.#onChange();
+		if (this.#peers.get(peer.id) !== peer) return;
+		this.#peers.delete(peer.id);
+		if (this.#guestSong?.peer === peer) this.#perform({ do: 'next' });
+		this.#onChange();
 	}
 
-	#onMessage(peer, data, remove) {
+	#onMessage(peer, data) {
 		try {
 			const message = JSON.parse(data);
-			if (message.t === 'hello') this.#greet(peer, message, remove).catch(e => warn('could not welcome a guest', e));
+			if (message.t === 'hello') this.#greet(peer, message).catch(e => warn('could not welcome a guest', e));
 			else if (!peer.greeted) return;
-			else if (message.t === 'ping') this.#send(peer, { t: 'pong', c: number(message.c), h: Date.now() });
+			else if (message.t === 'ping') send(peer.channel, { t: 'pong', c: number(message.c), h: Date.now() });
+			else if (message.t === 'control') this.#control(peer, readControl(message));
+			else if (['mine', 'art', 'done'].includes(message.t)) this.#heardFrom(peer, message);
 			else if (message.t === 'name') {
 				peer.name = cleanName(message.name);
 				this.#onChange();
@@ -191,62 +217,142 @@ export class Host {
 		}
 	}
 
-	#send(peer, message) {
-		this.#sendText(peer, JSON.stringify(message));
+	#control(peer, control) {
+		if (!this.allowed || !control) send(peer.channel, { t: 'denied' });
+		else this.#perform(control, peer);
 	}
 
-	#sendText(peer, text) {
-		if (peer.channel?.readyState === 'open') peer.channel.send(text);
+	#perform(control, peer) {
+		const song = this.#guestSong;
+		if (control.do === 'play') return this.#choose(control, peer);
+		if (song && ['pause', 'resume', 'seek'].includes(control.do)) return send(song.peer.channel, { t: 'control', ...control });
+		this.#endGuestSong();
+		if (song && control.do === 'previous') player.resume();
+		else player[control.do](control.pos);
+	}
+
+	#choose(control, peer) {
+		const turn = ++this.#turn, current = () => turn === this.#turn && !this.#stopped;
+		const { uri } = control;
+		this.#starting = this.#starting.then(async () => {
+			if (!current()) return;
+			const friendOnly = isLocal(uri) && !await player.localPath(uri);
+			if (!current() || (friendOnly && !this.#peers.has(peer.id))) return;
+			if (friendOnly) return this.#startGuestSong(control, peer);
+			this.#endGuestSong();
+			if (player.now().uri !== uri) return player.insert(uri);
+			player.seek(0);
+			player.resume();
+		}).catch(e => {
+			warn('could not play the song a friend chose', e);
+			send(peer.channel, { t: 'denied' });
+		});
+	}
+
+	#startGuestSong({ uri, title, artist, dur }, peer) {
+		this.#endGuestSong();
+		const now = Date.now(), own = player.now();
+		this.#guestSong = { peer, uri, title, artist, dur, pos: 0, at: now, playing: true, stream: true, missing: null, art: null, reportedAt: now, own: own.uri, quiet: false };
+		this.#sound.clear();
+		player.pause();
+		const { track } = peer.audio.receiver;
+		this.#audio.volume = player.volume();
+		playStream(this.#audio, track);
+		this.#sound.relay(track);
+		send(peer.channel, { t: 'share', uri });
+		this.#broadcastState();
+		this.#onChange();
+	}
+
+	#endGuestSong() {
+		if (!this.#guestSong) return;
+		this.#guestSong = null;
+		this.#audio.srcObject = null;
+		this.#sound.relay(null);
+		this.#onChange();
+	}
+
+	#heardFrom(peer, message) {
+		const song = this.#guestSong;
+		if (song?.peer !== peer || song.uri !== message.uri) return;
+		if (message.t === 'done') return this.#perform({ do: 'next' });
+		if (message.t === 'art') {
+			song.art = readArt(message);
+			if (song.art) this.#broadcast({ t: 'art', ...song.art });
+			return this.#onChange();
+		}
+		const before = { ...song };
+		const { pos, at, playing, dur, stream } = readState(message);
+		const reason = text(message.reason);
+		Object.assign(song, { pos, at, playing, dur, stream, reportedAt: Date.now() });
+		if (!reason) song.missing = null;
+		else if (song.missing?.reason !== reason) song.missing = { title: song.title, reason, place: '' };
+		if (['playing', 'stream', 'missing'].every(name => before[name] === song[name])) return;
+		this.#broadcastState();
+		this.#onChange();
+	}
+
+	#pressed({ name }) {
+		if (name === 'play') {
+			this.#turn++;
+			this.#endGuestSong();
+		}
+		const song = this.#guestSong;
+		if (!song) return true;
+		if (name === 'resume') this.#toggleGuestSong();
+		else if (name === 'next' || name === 'previous') this.#perform({ do: name });
+		return false;
+	}
+
+	#toggleGuestSong() {
+		this.#perform({ do: this.#guestSong.playing ? 'pause' : 'resume' });
 	}
 
 	#broadcast(message) {
-		const text = JSON.stringify(message);
-		for (const peer of this.#peers.values()) if (peer.greeted) this.#sendText(peer, text);
+		for (const peer of this.#greeted) send(peer.channel, message);
 	}
 
-	#state({ album, ...now } = player.now()) {
-		return { t: 'state', ...now, at: Date.now(), stream: this.#track.uri === now.uri && this.#track.stream };
+	#broadcastState() {
+		for (const peer of this.#greeted) send(peer.channel, this.#state(peer));
+	}
+
+	#state(peer) {
+		const { allowed } = this, song = this.guestSong;
+		if (song) return { t: 'state', ...song, allowed, mine: peer === this.#guestSong.peer };
+		const { uri, title, artist, dur, pos, playing } = player.now();
+		return { t: 'state', uri, title, artist, dur, pos, playing, at: Date.now(), allowed, mine: false, stream: this.#sound.uri === uri && this.#sound.stream };
 	}
 
 	#tick() {
 		const now = player.now();
-		if (now.uri !== this.#track.uri) this.#changeTrack(now);
-		if (this.#track.ready) this.#streamer.follow(now.pos, now.playing);
-		this.#broadcast(this.#state(now));
-	}
-
-	#whyMissing(path) {
-		const place = path ? ` (file location: ${path})` : '';
-		if (helper.ready) return `the file can't be opened${place}`;
-		if (this.#library.size) return `it isn't in the folder you chose${place}`;
-		return helper.installed ? "the helper program isn't running" : 'no music folder is chosen';
-	}
-
-	async #changeTrack(now) {
-		const local = !!now.uri?.startsWith('spotify:local:');
-		const track = this.#track = { uri: now.uri, stream: local, ready: false, art: null };
-		const current = () => this.#track === track && !this.#stopped;
-		this.#streamer.unload();
-		this.missing = null;
-		this.#onChange();
-		if (!local) return;
-		try {
-			const path = await player.localPath(now.uri);
-			const file = await helper.file(path) || await this.#library.find({ ...now, path });
-			if (!current()) return;
-			if (!file) throw new Error(this.#whyMissing(path));
-			await this.#streamer.load(file, now.dur);
-			if (!current()) return;
-			track.ready = true;
-			this.#tick();
-			const image = await coverOf(file).catch(() => null);
-			if (image && current()) this.#broadcast(track.art = { t: 'art', uri: now.uri, image });
-		} catch (e) {
-			if (!current()) return;
-			track.stream = false;
-			this.missing = { title: now.title, reason: e.message };
-			this.#broadcast(this.#state());
-			this.#onChange();
+		if (this.#guestSong) this.#watchGuestSong(now);
+		if (!this.#guestSong) {
+			if (now.uri !== this.#sound.uri) this.#sound.change(now);
+			this.#sound.follow(now);
 		}
+		this.#broadcastState();
+	}
+
+	#watchGuestSong(now) {
+		const song = this.#guestSong;
+		this.#audio.volume = player.volume();
+		if (Date.now() - song.reportedAt > SILENT_MS) return this.#perform({ do: 'next' });
+		const settled = Date.now() - player.commandedAt > SETTLED_MS;
+		if (!now.playing) song.quiet ||= settled;
+		else if (!song.quiet) {
+			if (settled || now.uri !== song.own) player.pause();
+			song.own = now.uri;
+		} else if (now.uri === song.own) {
+			song.quiet = false;
+			player.pause();
+			this.#toggleGuestSong();
+		} else this.#endGuestSong();
+	}
+
+	#soundChanged() {
+		if (this.#stopped || this.#guestSong) return;
+		this.#sound.follow(player.now());
+		this.#broadcastState();
+		this.#onChange();
 	}
 }

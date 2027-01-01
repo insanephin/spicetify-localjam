@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 
-const modules = ['log', 'protocol', 'tags', 'library', 'codes', 'mailbox', 'link', 'follow', 'helper', 'player', 'streamer', 'host', 'guest', 'ui', 'main'];
+const modules = ['log', 'protocol', 'tags', 'library', 'codes', 'mailbox', 'link', 'follow', 'control', 'helper', 'player', 'streamer', 'sound', 'host', 'guest', 'ui', 'main'];
 const at = path => new URL(path, import.meta.url);
 
 const names = new Map();
