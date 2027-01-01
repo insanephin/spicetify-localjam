@@ -24,6 +24,7 @@ export const readState = message => ({
 	stream: message.stream === true,
 	allowed: message.allowed === true,
 	mine: message.mine === true,
+	loudness: Number.isFinite(message.loudness) ? message.loudness : null,
 });
 
 export function readControl(message) {

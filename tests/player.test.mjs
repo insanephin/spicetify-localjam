@@ -101,3 +101,13 @@ test('remembers when a command last ran, ours or the user\'s', () => {
 	origin.pause();
 	assert.ok(Date.now() - player.commandedAt < 1000);
 });
+
+test('turns the volume down as much as Spotify does', () => {
+	const at = (level, mute = false) => Object.assign(Spicetify.Player, { getVolume: () => level, getMute: () => mute }) && player.volume();
+	for (const [level, gain] of [[0.2, 0.01], [0.3, 0.0178], [0.4, 0.0316], [0.5, 0.0563], [0.6, 0.1], [0.7, 0.1779], [0.7312, 0.213], [0.8, 0.3164]]) {
+		assert.ok(Math.abs(at(level) / gain - 1) < 0.01, `${level}: ${at(level)}, expected ${gain}`);
+	}
+	assert.equal(at(1), 1);
+	assert.equal(at(0), 0);
+	assert.equal(at(0.5, true), 0);
+});

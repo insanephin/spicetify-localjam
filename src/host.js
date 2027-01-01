@@ -1,11 +1,12 @@
 import { deriveRoom, inviteCode, makeSecret, openCode, packCode, prove, proven } from './codes.js';
 import { isLocal, positionAt } from './follow.js';
-import { addAddress, BUFFER_MS, describe, newPeer, playStream, send, sendSound } from './link.js';
+import { addAddress, BUFFER_MS, describe, newPeer, send, sendSound } from './link.js';
 import { warn } from './log.js';
 import { openMailbox } from './mailbox.js';
 import { player } from './player.js';
 import { cleanName, number, PROTOCOL, readArt, readControl, readState, text, TICK_MS } from './protocol.js';
 import { LocalSound } from './sound.js';
+import { Speaker } from './speaker.js';
 
 const MAX_GUESTS = 10;
 const MAX_PEERS = 20;
@@ -21,7 +22,7 @@ export class Host {
 	allowed = true;
 	#peers = new Map();
 	#sound;
-	#audio = new Audio();
+	#speaker = new Speaker();
 	#guestSong = null;
 	#secret = makeSecret();
 	#name;
@@ -47,8 +48,8 @@ export class Host {
 
 	get guestSong() {
 		if (!this.#guestSong) return null;
-		const { uri, title, artist, dur, pos, at, playing, stream } = this.#guestSong;
-		return { uri, title, artist, dur, pos, at, playing, stream };
+		const { uri, title, artist, dur, pos, at, playing, stream, loudness } = this.#guestSong;
+		return { uri, title, artist, dur, pos, at, playing, stream, loudness };
 	}
 
 	get heard() {
@@ -71,6 +72,7 @@ export class Host {
 		this.#timer = setInterval(tick, TICK_MS);
 		this.#unlisten = player.listen(tick);
 		this.#ignoreUser = player.intercept(command => this.#pressed(command));
+		this.#speaker.open();
 		tick();
 		const { address, key } = await deriveRoom(this.#secret);
 		if (this.#stopped) return;
@@ -100,7 +102,7 @@ export class Host {
 		clearInterval(this.#timer);
 		this.#unlisten?.();
 		this.#ignoreUser?.();
-		this.#audio.srcObject = null;
+		this.#speaker.close();
 		this.#mailbox?.close();
 		this.#broadcast({ t: 'bye' });
 		const peers = [...this.#peers.values()];
@@ -113,7 +115,7 @@ export class Host {
 
 	setAllowed(allowed) {
 		this.allowed = allowed;
-		this.#broadcastState();
+		this.#sendState();
 		this.#onChange();
 	}
 
@@ -184,7 +186,7 @@ export class Host {
 		clearTimeout(peer.expiry);
 		send(peer.channel, { t: 'welcome', name: this.#name, proof });
 		peer.greeted = true;
-		send(peer.channel, this.#state(peer));
+		this.#sendState([peer]);
 		const { art } = this.#guestSong ?? this.#sound;
 		if (art) send(peer.channel, { t: 'art', ...art });
 		this.#onChange();
@@ -252,22 +254,22 @@ export class Host {
 	#startGuestSong({ uri, title, artist, dur }, peer) {
 		this.#endGuestSong();
 		const now = Date.now(), own = player.now();
-		this.#guestSong = { peer, uri, title, artist, dur, pos: 0, at: now, playing: true, stream: true, missing: null, art: null, reportedAt: now, own: own.uri, quiet: false };
+		this.#guestSong = { peer, uri, title, artist, dur, pos: 0, at: now, playing: true, stream: true, loudness: null, missing: null, art: null, reportedAt: now, own: own.uri, quiet: false };
 		this.#sound.clear();
 		player.pause();
 		const { track } = peer.audio.receiver;
-		this.#audio.volume = player.volume();
-		playStream(this.#audio, track);
+		this.#speaker.adjust(null);
+		this.#speaker.play(track);
 		this.#sound.relay(track);
 		send(peer.channel, { t: 'share', uri });
-		this.#broadcastState();
+		this.#sendState();
 		this.#onChange();
 	}
 
 	#endGuestSong() {
 		if (!this.#guestSong) return;
 		this.#guestSong = null;
-		this.#audio.srcObject = null;
+		this.#speaker.clear();
 		this.#sound.relay(null);
 		this.#onChange();
 	}
@@ -282,13 +284,14 @@ export class Host {
 			return this.#onChange();
 		}
 		const before = { ...song };
-		const { pos, at, playing, dur, stream } = readState(message);
+		const { pos, at, playing, dur, stream, loudness } = readState(message);
 		const reason = text(message.reason);
-		Object.assign(song, { pos, at, playing, dur, stream, reportedAt: Date.now() });
+		Object.assign(song, { pos, at, playing, dur, stream, loudness, reportedAt: Date.now() });
+		this.#speaker.adjust(loudness);
 		if (!reason) song.missing = null;
 		else if (song.missing?.reason !== reason) song.missing = { title: song.title, reason, place: '' };
-		if (['playing', 'stream', 'missing'].every(name => before[name] === song[name])) return;
-		this.#broadcastState();
+		if (['playing', 'stream', 'missing', 'loudness'].every(name => before[name] === song[name])) return;
+		this.#sendState();
 		this.#onChange();
 	}
 
@@ -312,15 +315,15 @@ export class Host {
 		for (const peer of this.#greeted) send(peer.channel, message);
 	}
 
-	#broadcastState() {
-		for (const peer of this.#greeted) send(peer.channel, this.#state(peer));
+	#sendState(peers = this.#greeted) {
+		const song = this.guestSong ?? this.#ownSong();
+		for (const peer of peers) send(peer.channel, { t: 'state', ...song, allowed: this.allowed, mine: peer === this.#guestSong?.peer });
 	}
 
-	#state(peer) {
-		const { allowed } = this, song = this.guestSong;
-		if (song) return { t: 'state', ...song, allowed, mine: peer === this.#guestSong.peer };
+	#ownSong() {
 		const { uri, title, artist, dur, pos, playing } = player.now();
-		return { t: 'state', uri, title, artist, dur, pos, playing, at: Date.now(), allowed, mine: false, stream: this.#sound.uri === uri && this.#sound.stream };
+		const { stream, loudness } = this.#sound;
+		return { uri, title, artist, dur, pos, at: Date.now(), playing, stream: this.#sound.uri === uri && stream, loudness };
 	}
 
 	#tick() {
@@ -330,12 +333,12 @@ export class Host {
 			if (now.uri !== this.#sound.uri) this.#sound.change(now);
 			this.#sound.follow(now);
 		}
-		this.#broadcastState();
+		this.#sendState();
 	}
 
 	#watchGuestSong(now) {
 		const song = this.#guestSong;
-		this.#audio.volume = player.volume();
+		this.#speaker.adjust(song.loudness);
 		if (Date.now() - song.reportedAt > SILENT_MS) return this.#perform({ do: 'next' });
 		const settled = Date.now() - player.commandedAt > SETTLED_MS;
 		if (!now.playing) song.quiet ||= settled;
@@ -352,7 +355,7 @@ export class Host {
 	#soundChanged() {
 		if (this.#stopped || this.#guestSong) return;
 		this.#sound.follow(player.now());
-		this.#broadcastState();
+		this.#sendState();
 		this.#onChange();
 	}
 }

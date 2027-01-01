@@ -51,6 +51,10 @@ Friends can control the Jam too. Play a song, pause, seek or skip in your own Sp
 
 Anyone's local songs can be played for everyone. If you installed with `-Guest`, choose your music folder in LocalJam first.
 
+Friends' local songs play on the output device chosen in Spotify's settings. If it isn't the system default, Spotify asks for microphone access when a Jam starts, because its browser shows output devices only with that permission. Nothing is recorded, but Spotify remembers the permission for everything running inside it, including other extensions. Without it, those songs play on the Windows default output.
+
+They also follow Spotify's volume and its **Normalize volume** setting. Songs over 20 minutes, and songs from someone with an older version, are turned down by an estimate.
+
 When a friend's song ends, the host's list goes on. Starting an album or playlist as a friend plays only its first song. In the last 15 seconds of a song, a friend's next and previous media keys are ignored.
 
 If you can't connect, turn on Tailscale on both PCs. The host then uses **Invite with Tailscale**, and the friend uses **Join with Tailscale**.

@@ -2,7 +2,6 @@ import { warn } from './log.js';
 
 const REOPEN_MS = 5000;
 const HEARTBEAT_MS = 5000;
-
 const MAILBOX_URL = 'wss://0.peerjs.com';
 
 export function openMailbox(address, { onOpen, onClosed, onDescription }) {

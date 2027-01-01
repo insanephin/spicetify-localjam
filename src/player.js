@@ -1,5 +1,7 @@
 import { warn } from './log.js';
 
+const VOLUME_RANGE_DB = 50;
+
 const chosen = item => ({ name: item?.uri ? 'play' : 'next' });
 
 const COMMANDS = {
@@ -51,7 +53,10 @@ export const player = {
 			return '';
 		}
 	},
-	volume: () => (Spicetify.Player.getMute?.() ? 0 : Math.min(1, Math.max(0, Spicetify.Player.getVolume()))),
+	volume() {
+		const level = Spicetify.Player.getMute?.() ? 0 : Math.min(1, Math.max(0, Spicetify.Player.getVolume()));
+		return level && 10 ** (VOLUME_RANGE_DB * (level - 1) / 20);
+	},
 	play: async uri => ours(() => Spicetify.Player.playUri(uri)),
 	resume: () => ours(() => Spicetify.Player.play()),
 	pause: () => ours(() => Spicetify.Player.pause()),

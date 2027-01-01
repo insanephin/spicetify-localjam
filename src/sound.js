@@ -37,6 +37,10 @@ export class LocalSound {
 		return this.#streamer.track;
 	}
 
+	get loudness() {
+		return this.#streamer.loudness;
+	}
+
 	clear() {
 		this.#set(null, false);
 	}

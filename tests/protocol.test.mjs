@@ -13,7 +13,9 @@ test('keeps the full address of a long Korean title', () => {
 
 test('turns malformed state into harmless values', () => {
 	assert.deepEqual(readState({ uri: 5, title: {}, artist: null, dur: 'x', pos: NaN, at: Infinity, playing: 1, stream: 'yes' }),
-		{ uri: '', title: '', artist: '', dur: 0, pos: 0, at: 0, playing: false, stream: false, allowed: false, mine: false });
+		{ uri: '', title: '', artist: '', dur: 0, pos: 0, at: 0, playing: false, stream: false, allowed: false, mine: false, loudness: null });
+	assert.equal(readState({ loudness: '-9' }).loudness, null);
+	assert.equal(readState({ loudness: -9 }).loudness, -9);
 	assert.equal(readState({ title: 'x'.repeat(5000) }).title.length, 500);
 });
 

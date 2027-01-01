@@ -6,7 +6,7 @@ const TAG_READERS = 8;
 const QUICK_REFUSAL_MS = 400;
 
 const normal = s => (s || '').normalize('NFC').toLowerCase().replace(/\s+/g, ' ').trim();
-const pathOf = file => (file.localjamPath || file.webkitRelativePath || file.name).replace(/\\/g, '/').normalize('NFC').toLowerCase();
+const pathParts = path => path.replace(/\\/g, '/').normalize('NFC').toLowerCase().split('/');
 const stem = file => normal(file.name.replace(/\.[^.]+$/, ''));
 
 function decodePart(text) {
@@ -57,10 +57,10 @@ export class Library {
 
 	#findByPath(path) {
 		if (!path) return null;
-		const wanted = path.replace(/\\/g, '/').normalize('NFC').toLowerCase().split('/');
+		const wanted = pathParts(path);
 		let best = null, bestDepth = 0, tied = false;
 		for (const file of this.#files) {
-			const have = pathOf(file).split('/');
+			const have = pathParts(file.localjamPath || file.webkitRelativePath || file.name);
 			let depth = 0;
 			while (depth < have.length && depth < wanted.length && have.at(-1 - depth) === wanted.at(-1 - depth)) depth++;
 			if (depth > bestDepth) [best, bestDepth, tied] = [file, depth, false];

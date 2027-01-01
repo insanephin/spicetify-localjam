@@ -1,12 +1,13 @@
 import { deriveRoom, openCode, packCode, prove, proven } from './codes.js';
 import { choose, holding, newIntent, noticed, overdue, press, release, songOver } from './control.js';
 import { follow, newMemory, positionAt, sameTrack } from './follow.js';
-import { BUFFER_MS, describe, newPeer, opusOnly, playStream, send, sendSound } from './link.js';
+import { BUFFER_MS, describe, newPeer, opusOnly, send, sendSound } from './link.js';
 import { warn } from './log.js';
 import { openMailbox } from './mailbox.js';
 import { player } from './player.js';
 import { cleanName, number, PROTOCOL, readArt, readControl, readState, readUri, TICK_MS } from './protocol.js';
 import { LocalSound } from './sound.js';
+import { Speaker } from './speaker.js';
 
 const PING_MS = 5000;
 const ASK_AGAIN_MS = 5000;
@@ -41,7 +42,7 @@ export class Guest {
 	#offset = 0;
 	#bestTrip = Infinity;
 	#retries = 0;
-	#audio = new Audio();
+	#speaker = new Speaker();
 	#name;
 	#onChange;
 	#onNotice;
@@ -63,7 +64,7 @@ export class Guest {
 		this.#library = library;
 		this.#onChange = onChange;
 		this.#onNotice = onNotice;
-		this.#audio.muted = true;
+		this.#speaker.muted = true;
 	}
 
 	get streaming() {
@@ -148,7 +149,7 @@ export class Guest {
 		opusOnly(this.#voice);
 		pc.addEventListener('track', ({ track, receiver }) => {
 			receiver.jitterBufferTarget = BUFFER_MS;
-			playStream(this.#audio, track);
+			this.#speaker.play(track);
 		});
 		const channel = pc.createDataChannel('localjam');
 		channel.addEventListener('open', () => this.#pc === pc && this.#hello(pc, channel));
@@ -214,6 +215,7 @@ export class Guest {
 		this.#timer = setInterval(() => this.#tick(), TICK_MS);
 		this.#unlisten = player.listen(() => this.#tick());
 		this.#ignoreUser = player.intercept(command => this.#pressed(command));
+		this.#speaker.open();
 		this.#onChange();
 	}
 
@@ -239,8 +241,8 @@ export class Guest {
 		const pc = this.#pc;
 		this.#pc = null;
 		pc?.close();
-		this.#audio.muted = true;
-		this.#audio.srcObject = null;
+		this.#speaker.muted = true;
+		this.#speaker.close();
 	}
 
 	#lost() {
@@ -283,7 +285,7 @@ export class Guest {
 		const before = this.state;
 		this.state = state;
 		if (before?.uri !== state.uri) this.gaveUp = false;
-		if (before && ['uri', 'playing', 'stream', 'allowed', 'mine'].every(name => before[name] === state[name])) return;
+		if (before && ['uri', 'playing', 'stream', 'allowed', 'mine', 'loudness'].every(name => before[name] === state[name])) return;
 		this.#patientUntil = 0;
 		this.#tick();
 		this.#onChange();
@@ -359,8 +361,8 @@ export class Guest {
 		const { uri, pos, playing, dur } = current;
 		if (uri !== this.#sharing) return;
 		this.#sound.follow(current);
-		const { stream, missing } = this.#sound;
-		send(this.#channel, { t: 'mine', uri, pos, playing, dur, at: Date.now() + this.#offset, stream, reason: missing?.reason });
+		const { stream, missing, loudness } = this.#sound;
+		send(this.#channel, { t: 'mine', uri, pos, playing, dur, at: Date.now() + this.#offset, stream, loudness, reason: missing?.reason });
 	}
 
 	#obey(control) {
@@ -370,7 +372,7 @@ export class Guest {
 	}
 
 	#playForAll(before, current, { waiting, sought }) {
-		this.#audio.muted = true;
+		this.#speaker.muted = true;
 		const uri = this.#sharing, now = Date.now();
 		if (!uri) return;
 		if (this.#returning) {
@@ -422,8 +424,8 @@ export class Guest {
 		if (this.#sharing) this.#stopSharing();
 		if (waiting || now < this.#patientUntil) return;
 		const step = follow({ ...this.state, pos: this.position }, current, this.#memory, now);
-		this.#audio.muted = !step.stream;
-		this.#audio.volume = player.volume();
+		this.#speaker.muted = !step.stream;
+		this.#speaker.adjust(this.state.loudness);
 		if (step.action === 'play') player.play(step.uri).catch(e => warn('could not play', step.uri, e));
 		else if (step.action === 'giveup') this.#giveUp();
 		else if (step.action !== 'none') player[step.action](step.pos);

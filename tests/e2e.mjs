@@ -58,6 +58,7 @@ const advance = () => { for (;;) { const u = s.queue.shift() ?? s.list[++s.at]; 
 const back = () => { if (pos() > 3000 || !s.past.length) return set(0, s.playing); s.uri = s.past.pop(); set(0, true); fire('songchange'); };
 const pause = p => { set(pos(), !p); fire('onplaypause'); };
 setInterval(() => { if (s.playing && pos() >= length()) s.repeat ? set(0, true) : advance(); }, 50);
+s.choose = name => { s.output = name && { id: 'spotify-' + name, description: name }; fire('selectedDeviceChanged'); };
 s.key = k => ({ pause: () => pause(true), play: () => pause(false), next: advance, previous: back })[k]();
 const later = run => new Promise(done => setTimeout(() => done(run()), s.lag));
 const origin = Object.create({
@@ -82,6 +83,12 @@ window.Spicetify = {
 		removeEventListener: (e, h) => (handlers[e] = (handlers[e] || []).filter(x => x !== h)),
 	},
 	Platform: {
+		SettingsAPI: { quality: { normalizeVolume: { getValue: async () => true, subValue: () => () => {} }, volumeLevel: { getValue: async () => 0, subValue: () => () => {} } } },
+		ExclusiveModeAPI: {
+			selectedAudioDevice: () => s.output?.id,
+			audioDevices: () => (s.output ? [s.output] : []),
+			getEvents: () => ({ addListener: (e, h) => { Spicetify.Player.addEventListener(e, h); return () => Spicetify.Player.removeEventListener(e, h); } }),
+		},
 		LocalFilesAPI: { _client: { getLocalFilePath: async ({ uri }) => {
 			if (params.has('lacks') && !s.owns.includes(uri)) return {};
 			if (params.has('path')) return { filePath: params.get('path') };
@@ -210,7 +217,7 @@ async function openPage(query) {
 	};
 	await until('!!window.openPanel');
 	await run('openPanel()');
-	return { run, until, sessionId, close: () => cdp('Target.disposeBrowserContext', { browserContextId }) };
+	return { run, until, sessionId, context: browserContextId, close: () => cdp('Target.disposeBrowserContext', { browserContextId }) };
 }
 
 async function chooseFolder(page, files) {
@@ -223,6 +230,12 @@ async function chooseFolder(page, files) {
 }
 
 const near = (a, b) => assert.ok(Math.abs(a - b) <= 12, `${a} Hz, expected ${b} Hz`);
+
+function normalized(volume, loudness) {
+	assert.ok(loudness > -12 && loudness < -9, `loudness ${loudness}`);
+	const expected = 10 ** ((-25 - 19 - loudness) / 20);
+	assert.ok(Math.abs(volume / expected - 1) < 0.01, `volume ${volume}, expected ${expected}`);
+}
 
 async function inviteScenario() {
 	const host = await openPage('name=Host'), guest = await openPage('name=Friend');
@@ -252,7 +265,7 @@ async function inviteScenario() {
 	await sleep(2000);
 	const sound = await guest.run('hear()');
 	near(sound.left, 440); near(sound.right, 1500);
-	assert.equal(sound.volume, 0.5);
+	normalized(sound.volume, await guest.run('localjam.guest.state.loudness'));
 	assert.equal(await guest.run('document.querySelector(".localjam-card .title").textContent'), 'tone');
 	assert.ok(!(await guest.run('calls')).includes('play:spotify:local:Me::tone:60'));
 	console.log('ok local song arrives in stereo');
@@ -534,7 +547,8 @@ async function shareScenario() {
 	const [hostHears, bHears, aHears] = await Promise.all([host, b, a].map(p => p.run('hear()')));
 	near(hostHears.left, 440); near(hostHears.right, 1500);
 	near(bHears.left, 440); near(bHears.right, 1500);
-	assert.equal(hostHears.volume, 0.5);
+	normalized(hostHears.volume, await host.run('localjam.host.guestSong.loudness'));
+	normalized(bHears.volume, await b.run('localjam.guest.state.loudness'));
 	assert.equal(aHears.muted, true);
 	assert.ok(await a.run(playing(TONE)));
 	assert.equal(await a.run('localjam.guest.heard'), null);
@@ -725,6 +739,32 @@ async function helperScenario() {
 	}
 }
 
+async function outputScenario() {
+	const host = await openPage('name=Host'), guest = await openPage('name=Friend');
+	for (const page of [host, guest]) await cdp('Browser.grantPermissions', { permissions: ['audioCapture'], browserContextId: page.context });
+	const labels = await guest.run(`(async () => (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audiooutput' && !['default', 'communications'].includes(d.deviceId)).map(d => d.label))()`);
+	if (labels.length < 2) return console.log('skipped: following the output needs two output devices');
+	const [first, second] = labels.map(label => label.replace(/ \((?:[\da-f]{4}:[\da-f]{4}|Bluetooth)\)$/i, ''));
+	const on = name => `(async () => { const d = (await navigator.mediaDevices.enumerateDevices()).find(x => x.deviceId === audios[0].sinkId); return !!audios[0].sinkId && d?.label.startsWith(${JSON.stringify(name)}); })()`;
+	for (const page of [host, guest]) await page.run(`sim.choose(${JSON.stringify(first)})`);
+	await chooseFolder(host, [join(work, 'music')]);
+	await host.run('press("Start Jam")');
+	await host.until('localjam.host?.online');
+	await joinJam(host, guest);
+	await host.run('Spicetify.Player.playUri("spotify:local:Me::tone:60")');
+	await guest.until('localjam.guest.streaming');
+	await guest.until(on(first));
+	await host.until(on(first));
+	await guest.run(`sim.choose(${JSON.stringify(second)})`);
+	await guest.until(on(second));
+	await sleep(1500);
+	near((await guest.run('hear()')).right, 1500);
+	await guest.run('sim.choose(null)');
+	await guest.until('audios[0].sinkId === ""');
+	console.log(`ok the sound follows the output chosen in Spotify (${labels.length} outputs)`);
+	await Promise.all([host.close(), guest.close()]);
+}
+
 async function strangerScenario() {
 	const host = await openPage('name=Host'), stranger = await openPage('name=Stranger');
 	await host.run('press("Start Jam")');
@@ -790,8 +830,8 @@ let failed = false;
 try {
 	mkdirSync(join(work, 'music'));
 	wav(join(work, 'music', 'tone.wav'));
-	const scenarios = { invite: inviteScenario, control: controlScenario, share: shareScenario, handover: handoverScenario, card: cardScenario, slow: slowScenario, address: addressScenario, stranger: strangerScenario, helper: helperScenario, live: liveScenario };
-	const chosen = process.argv.length > 2 ? process.argv.slice(2) : ['invite', 'control', 'share', 'handover', 'card', 'slow', 'address', 'stranger', 'helper'];
+	const scenarios = { invite: inviteScenario, control: controlScenario, share: shareScenario, handover: handoverScenario, card: cardScenario, slow: slowScenario, address: addressScenario, stranger: strangerScenario, helper: helperScenario, output: outputScenario, live: liveScenario };
+	const chosen = process.argv.length > 2 ? process.argv.slice(2) : ['invite', 'control', 'share', 'handover', 'card', 'slow', 'address', 'stranger', 'helper', 'output'];
 	const results = await Promise.allSettled(chosen.map(name => scenarios[name]()));
 	for (const r of results) if (r.status === 'rejected') (failed = true, console.error('FAILED', r.reason));
 	if (problems.length) (failed = true, console.error('page errors', problems));

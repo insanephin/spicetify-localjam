@@ -1,5 +1,3 @@
-import { warn } from './log.js';
-
 const STUN = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun.cloudflare.com:3478'] }];
 const MAX_BITRATE = 256_000;
 export const BUFFER_MS = 300;
@@ -23,11 +21,6 @@ export function addAddress(sdp, address) {
 export function opusOnly(transceiver) {
 	const codecs = RTCRtpReceiver.getCapabilities('audio').codecs.filter(c => c.mimeType === 'audio/opus');
 	transceiver.setCodecPreferences(codecs);
-}
-
-export function playStream(audio, track) {
-	audio.srcObject = new MediaStream([track]);
-	audio.play().catch(e => warn('stream did not start', e));
 }
 
 export function send(channel, message) {

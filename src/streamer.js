@@ -1,4 +1,5 @@
 import { warn } from './log.js';
+import { measureLoudness } from './loudness.js';
 
 const STREAM_DRIFT_MS = 300;
 const MAX_DECODED_MS = 20 * 60_000;
@@ -16,6 +17,7 @@ class DecodedSong {
 		this.#context = context;
 		this.#output = output;
 		this.#buffer = buffer;
+		this.loudness = measureLoudness(buffer);
 	}
 
 	follow(pos, playing) {
@@ -85,6 +87,10 @@ export class Streamer {
 		this.#context.resume();
 		this.track = this.#output.stream.getAudioTracks()[0];
 		this.track.contentHint = 'music';
+	}
+
+	get loudness() {
+		return this.#song?.loudness ?? null;
 	}
 
 	async load(file, duration) {
